@@ -316,62 +316,69 @@ class DeepSeekOpenRouterClient(LLMProviderClientBase):
     def update_message_history(
         self, message_history, tool_call_info, tool_calls_exceeded=False
     ):
-        """Update message history with tool calls data (llm client specific)"""
+        """
+        Update message history with tool calls data (llm client specific).
+
+        DeepSeek (OpenAI Chat Completions-compatible) requires that any assistant
+        message containing `tool_calls` is followed by *tool* messages responding
+        to each `tool_call_id`.
+        """
 
         # Filter tool call results with type "text"
-        tool_call_info = [item for item in tool_call_info if item[1]["type"] == "text"]
+        tool_call_info = [item for item in tool_call_info if item[1].get("type") == "text"]
 
-        # Separate valid tool calls and bad tool calls
-        valid_tool_calls = [
-            (tool_id, content)
+        results_by_id: dict[str, str] = {
+            tool_id: content.get("text", "")
             for tool_id, content in tool_call_info
-            if tool_id != "FAILED"
-        ]
-        bad_tool_calls = [
-            (tool_id, content)
+            if tool_id and tool_id != "FAILED"
+        }
+
+        failed_texts: list[str] = [
+            content.get("text", "")
             for tool_id, content in tool_call_info
             if tool_id == "FAILED"
         ]
 
-        total_calls = len(valid_tool_calls) + len(bad_tool_calls)
+        requested_tool_call_ids: list[str] = []
+        for msg in reversed(message_history):
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                requested_tool_call_ids = [
+                    tc.get("id") for tc in msg.get("tool_calls", []) if tc.get("id")
+                ]
+                break
 
-        # Build output text
-        output_parts = []
+        # Fallback if we can't find the triggering assistant message (should be rare).
+        if not requested_tool_call_ids:
+            requested_tool_call_ids = list(results_by_id.keys())
 
-        if total_calls > 1:
-            # Handling for multiple tool calls
-            # Add tool result description
-            if tool_calls_exceeded:
-                output_parts.append(
-                    f"You made too many tool calls. I can only afford to process {len(valid_tool_calls)} valid tool calls in this turn."
+        # Emit one tool message per tool call id, preserving original order.
+        for tool_call_id in requested_tool_call_ids:
+            tool_text = results_by_id.get(tool_call_id)
+            if tool_text is None:
+                tool_text = (
+                    "Tool call skipped: exceeded max tool calls per turn."
+                    if tool_calls_exceeded
+                    else "Tool call result missing."
                 )
-            else:
-                output_parts.append(
-                    f"I have processed {len(valid_tool_calls)} valid tool calls in this turn."
+            message_history.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": tool_text,
+                }
+            )
+
+        # If we have non-tool-call failures (e.g., parsing/format issues), surface them.
+        if failed_texts:
+            merged_failed = "\n\n".join([t for t in failed_texts if t.strip()])
+            if merged_failed:
+                message_history.append(
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": merged_failed}],
+                    }
                 )
 
-            # Output each valid tool call result according to format
-            for i, (tool_id, content) in enumerate(valid_tool_calls, 1):
-                output_parts.append(f"Valid tool call {i} result:\n{content['text']}")
-
-            # Output bad tool calls results
-            for i, (tool_id, content) in enumerate(bad_tool_calls, 1):
-                output_parts.append(f"Failed tool call {i} result:\n{content['text']}")
-        else:
-            # For single tool call, output result directly
-            for tool_id, content in valid_tool_calls:
-                output_parts.append(content["text"])
-            for tool_id, content in bad_tool_calls:
-                output_parts.append(content["text"])
-
-        merged_text = "\n\n".join(output_parts)
-
-        message_history.append(
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": merged_text}],
-            }
-        )
         return message_history
 
     def parse_llm_response(self, llm_response) -> str:
